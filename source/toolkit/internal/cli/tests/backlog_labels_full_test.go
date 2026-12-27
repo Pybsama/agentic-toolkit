@@ -64,6 +64,9 @@ func TestLabelsSyncFullWithNothingToChangeSaysSoAndAsksNothing(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
 	}
+	if stderr != "" {
+		t.Errorf("unexpected prompt on stderr: %q", stderr)
+	}
 	if stdout != "nothing to change on o/r\n" {
 		t.Errorf("stdout = %q, want only that there is nothing to change", stdout)
 	}
@@ -84,6 +87,9 @@ func TestLabelsSyncFullPrintsEveryChangeBeforeAsking(t *testing.T) {
 	if code != 1 {
 		t.Errorf("a declined run exited %d, want 1", code)
 	}
+	if stdout != "" {
+		t.Errorf("declining the plan wrote to stdout: %q", stdout)
+	}
 	for _, want := range []string{
 		"create " + backlog.LabelQueued,
 		"update " + backlog.LabelBlocked,
@@ -94,15 +100,15 @@ func TestLabelsSyncFullPrintsEveryChangeBeforeAsking(t *testing.T) {
 		"a Factory that still applies " + running + " by name fails",
 		"Proceed? [y/N]",
 	} {
-		if !strings.Contains(stdout, want) {
-			t.Errorf("the plan does not say %q:\n%s", want, stdout)
+		if !strings.Contains(stderr, want) {
+			t.Errorf("the plan does not say %q:\n%s", want, stderr)
 		}
 	}
-	if strings.Contains(stdout, "#5") {
-		t.Errorf("the plan lists the closed issue as one to carry over:\n%s", stdout)
+	if strings.Contains(stderr, "#5") {
+		t.Errorf("the plan lists the closed issue as one to carry over:\n%s", stderr)
 	}
-	if strings.Index(stdout, "Proceed?") < strings.Index(stdout, "Factory") {
-		t.Errorf("the question comes before the plan:\n%s", stdout)
+	if strings.Index(stderr, "Proceed?") < strings.Index(stderr, "Factory") {
+		t.Errorf("the question comes before the plan:\n%s", stderr)
 	}
 	if !strings.Contains(stderr, "nothing was changed") {
 		t.Errorf("stderr does not say nothing was changed:\n%s", stderr)
@@ -182,6 +188,13 @@ func TestLabelsSyncFullOnYesCarriesEveryItemOverThenDeletes(t *testing.T) {
 			code, stdout, stderr := runAtTerminal(t, answer, fullSync...)
 			if code != 0 {
 				t.Fatalf("exit %d, stderr:\n%s\nstdout:\n%s", code, stderr, stdout)
+			}
+
+			if !strings.HasSuffix(stderr, "Proceed? [y/N] ") {
+				t.Errorf("stderr does not end with the question: %q", stderr)
+			}
+			if !strings.HasPrefix(stdout, "created "+backlog.LabelQueued+"\n") {
+				t.Errorf("stdout does not start with the first change: %q", stdout)
 			}
 
 			var open []int
@@ -301,8 +314,8 @@ func TestLabelsSyncFullNeverDeletesAnAgtkLabelThatIsNeitherCanonicalNorRetired(t
 	if code != 0 {
 		t.Fatalf("exit %d, stderr:\n%s", code, stderr)
 	}
-	if strings.Contains(stdout, "agtk:from-a-newer-release") {
-		t.Errorf("the plan or summary names a label it must leave alone:\n%s", stdout)
+	if strings.Contains(stdout+stderr, "agtk:from-a-newer-release") {
+		t.Errorf("the plan or summary names a label it must leave alone:\n%s", stdout+stderr)
 	}
 	var deletes []string
 	for _, w := range writes(fake) {
@@ -371,8 +384,11 @@ func TestLabelsSyncFullPrintsThePlanLineByLine(t *testing.T) {
 		"    closed issues and pull requests carrying " + running + " lose it when it is deleted\n" +
 		"    a Factory that still applies " + running + " by name fails once it is deleted\n" +
 		"Proceed? [y/N] "
-	if stdout != want {
-		t.Errorf("stdout =\n%s\nwant\n%s", stdout, want)
+	if stdout != "" {
+		t.Errorf("declining the plan wrote to stdout: %q", stdout)
+	}
+	if !strings.HasPrefix(stderr, want) {
+		t.Errorf("stderr =\n%s\nwant prefix\n%s", stderr, want)
 	}
 	if got := writes(fake); len(got) != 0 {
 		t.Errorf("a declined run wrote %v", got)
@@ -398,8 +414,11 @@ func TestLabelsSyncFullPlanSaysWhenNoOpenItemCarriesARetiredLabel(t *testing.T) 
 		"    closed issues and pull requests carrying " + running + " lose it when it is deleted\n" +
 		"    a Factory that still applies " + running + " by name fails once it is deleted\n" +
 		"Proceed? [y/N] "
-	if stdout != want {
-		t.Errorf("stdout =\n%s\nwant\n%s", stdout, want)
+	if stdout != "" {
+		t.Errorf("declining the plan wrote to stdout: %q", stdout)
+	}
+	if !strings.HasPrefix(stderr, want) {
+		t.Errorf("stderr =\n%s\nwant prefix\n%s", stderr, want)
 	}
 }
 
@@ -423,8 +442,8 @@ func TestLabelsSyncFullCountsADeleteAnsweredNotFoundAsDeleted(t *testing.T) {
 	if !strings.Contains(stdout, "deleted "+running+"\n") {
 		t.Errorf("the summary does not list %s as deleted:\n%s", running, stdout)
 	}
-	if stderr != "" {
-		t.Errorf("stderr = %q, want nothing", stderr)
+	if !strings.HasSuffix(stderr, "Proceed? [y/N] ") {
+		t.Errorf("unexpected output after the prompt: %q", stderr)
 	}
 }
 

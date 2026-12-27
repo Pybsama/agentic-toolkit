@@ -531,8 +531,11 @@ func syncLabelsFull(ctx context.Context, env *Env, repo, source string, reader *
 		fmt.Fprintf(env.Stdout, "nothing to change on %s\n", repo)
 		return nil
 	}
-	printLabelsPlan(env, repo, changes, plan)
-	if !confirmed(env) {
+	// Keep the plan and question together on stderr when stdout is
+	// redirected. Only the report of what changed goes to stdout.
+	prompt := &Env{Stdin: env.Stdin, Stdout: env.Stderr}
+	printLabelsPlan(prompt, repo, changes, plan)
+	if !confirmed(prompt) {
 		return &exitCodeError{code: 1, err: fmt.Errorf("not confirmed: nothing was changed on %s", repo)}
 	}
 
