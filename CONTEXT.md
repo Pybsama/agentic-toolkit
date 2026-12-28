@@ -1155,9 +1155,9 @@ The stored record of one model request's token use: input, output, cache-creatio
 counts, the model that produced them, and the **Project**, repo, **Claude account**, **Monitoring
 environment**, **Session id**, parent **Session id**, skill and agent it belongs to. The
 **Project**, repo, **Claude account**, parent **Session id**, skill and agent fields are each null
-when they cannot be determined, never an empty string. Identified by the request's `request_id`, so
-**Ingest** is an upsert and a re-sent row adds nothing. Holds counts and never a dollar amount; cost
-is computed from it at query time against the **Price table**.
+when they cannot be determined, never an empty string. Identified by the request's `request_id`:
+**Ingest** keeps the first copy it receives, and a re-sent row changes nothing. Holds counts and never a
+dollar amount; cost is computed from it at query time against the **Price table**.
 _Avoid_: event, record, entry, cost row
 
 **Session id**:
@@ -1212,7 +1212,7 @@ if it has one and the **Monitoring environment**. `agtk session init` gives it f
 which is how a repo opts in to monitoring. For a session `agtk` starts, it is given only by an `agtk` that
 itself runs in a session with a **Session id**, so a repo that never opted in is not measured. When it
 asks the **Collector** to wait for the parent, the new session's rows are stamped with the parent's
-**Active skill** at that moment. Without a registration, a session's rows are not collected.
+**Active skill** at that moment, or when `agtk` itself started for a session it starts. Without a registration, a session's rows are not collected.
 _Avoid_: link record, parent pointer, handshake
 
 **Unattributed**:

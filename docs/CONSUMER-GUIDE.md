@@ -1325,7 +1325,8 @@ on the machine can post to it.
   directory are never buffered or sent. Records of any other kind are counted and ignored.
 - **Registered sessions only.** Only events of a session that was registered with the Collector are
   forwarded; the events of any other session are dropped and counted. `agtk session init` registers
-  a session (`POST /v1/sessions`), as described below. A registration holds for the key id and
+  the session it runs in, and `agtk code-review` and `agtk memory curate` the Claude sessions they
+  start (`POST /v1/sessions`), as described below. A registration holds for the key id and
   endpoint of the token the Collector runs with: a Collector started with a token of another key id
   or endpoint forwards a running session only after that session is registered again. Rows are never
   sent under another token's destination.
@@ -1358,12 +1359,15 @@ they are. A `subagent_completed` event ends a run.
   that prompt's id changes nothing.
 - **Parent sessions.** A registration with a `parent_session_id` and `"await_parent": true` makes the
   Collector hold the session's rows in memory for ten seconds, answering each export at once, and
-  then send them with the parent's prompt and skill as of the registration (`parent_prompt_id`,
-  `parent_skill`). Registering the session again without `await_parent`, as its own `agtk session init`
-  hook does, changes neither unless it names another parent. `agtk monitor stop` sends what is held, and rows that can be neither held in the
+  then send them with the parent's prompt and skill (`parent_prompt_id`, `parent_skill`) as of
+  `started_at`, an RFC 3339 time. Without one, or with one in the future, they are those as of the
+  registration. When the Collector does not know what the parent was doing then, both are null.
+  Registering the session again without `await_parent`, as its own `agtk session init` hook does,
+  changes neither unless it names another parent. `agtk monitor stop` sends what is held, and rows that can be neither held in the
   Outbox nor sent are counted as lost.
 
-agtk has no command that sends either request.
+`agtk session prompt` reports submitted prompts, and the runs `agtk` starts ask to wait for their parent, both
+as described below.
 [ADR 0070](adr/0070-the-collector-relabels-rows-the-harness-left-without-their-skill.md) gives the
 reasons. The limits:
 
@@ -1408,6 +1412,44 @@ does not load, prints one line on stderr and does not change the exit code. The 
 the variable is set, 1 when it is not (a variable the source needs is unset, the hook input cannot be
 read, the source's id is not valid or the file cannot be written) and 2 for an unknown source, an
 invalid `id` or a wrong number of arguments.
+
+Each Claude session that `agtk code-review run` (with or without `--pr`), `agtk code-review loop run`
+or `agtk memory curate` starts gets its own id, passed as `--session-id` and `AGTK_SESSION_ID`, only
+when `agtk` itself has a non-blank `AGTK_SESSION_ID`. A run from a plain terminal is therefore not
+measured, unless the terminal ran `eval "$(agtk session init SHELL)"`. The session is registered as a
+child of the one in `AGTK_SESSION_ID`, with the directory `agtk` works in, `AGTK_PROJECT` when set and
+the monitoring environment, resolved as `agtk session init` resolves it. The registration also
+holds the time the command started as `started_at`, so a run a panel launches later still counts to the
+prompt and skill the command was started from. It asks to wait for its parent only when `CLAUDE_CODE_SESSION_ID` equals `AGTK_SESSION_ID`, which says the parent
+is a Claude Code session. A registered session exports its logs to the Collector instead of any logs
+backend the shell names, so that backend receives none of that run's log events, and the Collector
+keeps only the usage fields. A run started without `AGTK_SESSION_ID`, or with no Collector running,
+keeps the shell's logs settings. Its metrics and traces are left as the shell has them when it
+already enables Claude Code telemetry, and stay off otherwise. A registered run
+gets none of the headers the shell exports for its logs or for every signal, so none reaches the
+Collector. A shell that already enables Claude Code telemetry and sets `OTEL_EXPORTER_OTLP_HEADERS` needs
+them for its own backend, so a run started there is not registered or measured, and all its telemetry
+goes where the shell sends it. Leave the variables `agtk` sets alone: telemetry
+you send to another host is yours to secure.
+
+A run is measured only with Claude Code 2.1.217 or later. Older versions send the Collector the
+OpenTelemetry headers an administrator sets in Claude Code's managed settings, and those before 2.1.191
+send the logs, your account email included, through a proxy where one is set. So `agtk` reads
+`claude --version` before each run, in the directory the run starts in. Where managed settings send
+telemetry to a backend of their own, the logs go there and the run is not measured. A run with an older version, or
+one that cannot be read, goes ahead unregistered with the shell's own telemetry settings, and nothing is
+printed.
+
+With no Collector running, or a registration that fails
+or is not done within five seconds, the run goes ahead unregistered and nothing is printed. Codex
+runs are neither registered nor changed.
+
+`agtk session prompt` reports every submitted prompt. To use it, run it as Claude Code's
+`UserPromptSubmit` hook; no stack renders that hook. It reads the hook's JSON on stdin and sends the
+Collector the session id and prompt id, and the tool use id when the prompt is a wake-up: one that starts
+with `<task-notification>` and has a `<tool-use-id>` right after its task id. It waits at most one second. The prompt's text is
+not sent, and input without both ids sends nothing. It works with or without `AGTK_SESSION_ID`, prints
+nothing and exits 0 whether or not anything was sent (2 for an unknown flag or an argument).
 
 `agtk monitor start` starts one detached Collector per machine or container, on `usage.collector_port`,
 and waits until it answers. It needs an ingest token and refuses to start without one: run

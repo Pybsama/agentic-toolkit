@@ -60,9 +60,19 @@ The collector serves `POST /v1/logs`, `POST /v1/sessions`, `POST /v1/prompts` an
 From `user_prompt`, `skill_activated`, `tool_decision`, `tool_result` and `subagent_completed` events it
 reads ids, times and skill names only (`internal/collector/otlp.go`), and keeps them in memory (ADR 0070).
 
-`agtk session init` sends the session's id, parent, Project, monitoring environment and working
-directory to `POST /v1/sessions` over loopback, only after the listener on the port identified itself
-as the collector; to anything else it sends nothing.
+`agtk session init`, for its own session, and `agtk code-review` and `agtk memory curate`, for each
+Claude session they start, send the session's id, parent, Project, monitoring environment and working
+directory to `POST /v1/sessions` over loopback. The last two also send the time the command started.
+
+`agtk session prompt` reads a prompt-submit hook's JSON, which holds the whole prompt, and for every
+prompt sends the session id and prompt id, with the tool use id for a wake-up, to `POST /v1/prompts`. The
+prompt's text is never sent, logged or put in an error (`internal/cli/session_prompt.go`).
+
+Both posts go through `internal/sessionreg`, which sends no credential, uses no proxy, follows no
+redirect and posts only after the listener on the port identified itself as the collector.
+
+No OpenTelemetry header the user exports reaches the collector's port from a run `agtk` starts. A
+registered run is given none, and a run whose shell needs them for exporters of its own is not registered.
 
 ## Logs, output and usage rows
 
@@ -126,6 +136,9 @@ These are defects with an issue, so a change that relies on them or widens them 
 
 - Other people or programs on the same machine, and anyone already in control of the user's account.
 - A trusted party acting in bad faith.
+- Telemetry settings the user changes themselves; those a project ships are under "Accepted risks".
+  `agtk` points the usage logs of the sessions it starts at the local collector, and the consumer guide
+  says to leave those settings alone. A user who sends telemetry to another host owns the result. What `agtk` itself switches on or points somewhere is in scope.
 
 ## Judging a finding
 
