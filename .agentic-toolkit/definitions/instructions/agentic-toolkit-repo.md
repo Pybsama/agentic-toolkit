@@ -9,7 +9,8 @@ settings) from source repos into consumer repos, and drives a repo-resident memo
 multi-model code-review flow. Two things in one repo: a catalog of definitions under
 `.agentic-toolkit/catalog/` plus shareable stacks in `.agentic-toolkit/catalog/stacks/` bundling them, and the `agtk` CLI that consumer repos run
 to render a chosen stack into their platform's native layout (`.claude/`, `CLAUDE.md`,
-`.agents/`, `AGENTS.md`, `.codex/`).
+`.agents/`, `AGENTS.md`, `.codex/`). Beside them, `source/worker/` holds the usage ingest server, a
+TypeScript Cloudflare Worker.
 
 Full documentation: [README.md](README.md), [docs/CONSUMER-GUIDE.md](docs/CONSUMER-GUIDE.md).
 
@@ -25,7 +26,7 @@ before writing about any of those concepts. Terms there are precise and words li
 - **Install**: `make install`
 - **Test**: `make test` (`go -C source/toolkit test ./...`)
 - **Single test / package**: `go -C source/toolkit test ./internal/cli/tests -run TestName`
-- **Format**: `make fmt` (`gofmt -s -w .`)
+- **Format**: `make fmt` (`gofmt -s -w source/toolkit`)
 - **Regenerate the schema docs**: `make generate` — `docs/SCHEMA.md` and
   `docs/CONFIG-SCHEMA.md` are generated from the structs and committed
 - **Vet**: `make vet`
@@ -33,6 +34,14 @@ before writing about any of those concepts. Terms there are precise and words li
 
 Requires Go 1.26+. The module lives at `source/toolkit/go.mod`, not the repo root, so a bare
 `go test ./...` from the root finds no module — use the Makefile, or `go -C source/toolkit`.
+
+The Makefile covers the Go module only. The Worker has its own npm scripts and needs Node 26 or
+later (`source/worker/.node-version` pins one) and npm 11.10.0 or later; with an older Node or npm,
+the install fails:
+
+- **Install**: `npm --prefix source/worker ci`
+- **Test**: `npm --prefix source/worker test`
+- **Full check** (lint + typecheck + test + build): `npm --prefix source/worker run check`
 
 ## Project structure
 
@@ -44,7 +53,7 @@ Requires Go 1.26+. The module lives at `source/toolkit/go.mod`, not the repo roo
 - `source/toolkit/cmd/agtk/` — CLI entrypoint
 - `source/toolkit/internal/cli/` — every command is a `go.vipengele.org/cli` library command, not cobra.
   A usage error exits 2 (only `guard footers` opts in to a different code on purpose); `pr wait`
-  reports action needed with exit 8. `agtk config`, `update` and `version` run on the
+  reports action needed with exit 8, and `monitor status` exits 8 when it lists a problem. `agtk config`, `update` and `version` run on the
   `go.vipengele.org/config` and `go.vipengele.org/update` libraries
 - `source/toolkit/internal/` — CLI implementation (private packages): `resolver`, `lockfile`,
   `stack`, `definitions`, `sourceref`/`sourcestore` (fetch/cache), `gitenv` (the variables that name a repository to git; `sourcestore` runs git without them, and every test package that runs git unsets them in `TestMain`), `review`/`reviewrun`/`reviewpost`/
@@ -60,18 +69,18 @@ Requires Go 1.26+. The module lives at `source/toolkit/go.mod`, not the repo roo
   nothing; ADR-0029; `agtk pr threads` lists the threads with each comment's author and never its text), `loopstate` (the `pr` phase's ledger as `loops/<branch>/pr.json` on the branch
   `agtk-state` of `origin`: reads and pushes it through git with the user's own credential, never
   touching the worktree, index or branches; a stale write is refused; carries bytes and knows no ledger
-  field; ADR 0067), `reviewloop` (behind `agtk code-review loop begin|status|path|raise|run|report`: the review loop's ledger per branch and phase (`local` a file in the git directory, `pr` through `loopstate`), its pass cap (five by default, ten at most, ADR 0052) and the next-step state machine (a phase that would end capped or stalled first runs the Dismissal check, ADR 0061; the ledger records GREEN remarks, and read-only `loop report --phase <local|pr> [--json]` prints the account the skills post as one PR comment); every writer of the `local` ledger holds a flock on `local.json.lock` from read to save, apart from `loop run`'s `<phase>.review.lock` held across a panel; `loop run` gates a review on the ledger and records the reviewed head; `loop raise` lifts a capped phase's cap and refuses unless stdin and stdout are terminals; a capped `pr` phase also asks its owner for two more passes through `code-review ask`, ADR 0072), `triagecheck` (the triage contract's checker behind `agtk code-review triage`: the checks a triage step must pass before it is recorded in the ledger, and the owner acceptance `agtk code-review accept` records in it (trust-based, ADR 0051); shells out to git and gh), `reviewgit` (reads git for the loop and the checker) and `ledgerdoc` (the untyped JSON layer both read and write their documents through), `relay` (dispatches a registered repository's own GitHub Actions workflow to
+  field; ADR 0067), `reviewloop` (behind `agtk code-review loop begin|status|path|raise|run|report`: the review loop's ledger per branch and phase (`local` a file in the git directory, `pr` through `loopstate`), its pass cap (five by default, ten at most, ADR 0052) and the next-step state machine (a phase that would end capped or stalled first runs the Dismissal check, ADR 0061; the ledger records GREEN remarks, and read-only `loop report --phase <local|pr> [--json]` prints the account the skills post as one PR comment); every writer of the `local` ledger holds a flock on `local.json.lock` from read to save, apart from `loop run`'s `<phase>.review.lock` held across a panel; `loop run` gates a review on the ledger and records the reviewed head; `loop raise` lifts a phase's cap, run by a person or by an agent on their word, ADR 0076), `triagecheck` (the triage contract's checker behind `agtk code-review triage`: the checks a triage step must pass before it is recorded in the ledger, and the owner acceptance `agtk code-review accept` records in it (trust-based, ADR 0051); shells out to git and gh), `reviewgit` (reads git for the loop and the checker) and `ledgerdoc` (the untyped JSON layer both read and write their documents through), `relay` (dispatches a registered repository's own GitHub Actions workflow to
   post or approve on behalf of a machine holding no App registration; never imports `githubapp`),
   `cloudinit` (`agtk cloud init`: git identity and the user's own SSH signing key from `AGTK_*`
   environment variables), `usagerow` (the ingest row, one model request keyed by `request_id`), `usageidentity` (resolves
   a working directory to its Project and repo), `usagestate` (the Collector's per-machine Outbox under
   the XDG state directory, keyed by `request_id` and bounded in bytes by `usage.outbox_max_bytes`,
-  dropping its oldest batches when full, behind a flock lock, plus the flush stamps, the
+  dropping its oldest batches when full, behind a flock lock (`ReadReport` reads the state without the lock and writes nothing), plus the flush stamps, the
   rejected-row logs, the persisted counters and the registered-session table; unix only), `usagetoken` (the ingest token: format, file and
   `AGTK_USAGE_TOKEN`; `Withhold` and `DenyTools` keep it out of spawned model runs), `usageingest`
   (the Sender: wire format, retries, acknowledgement and classification of
   responses under the contract in `contracts/usage-ingest/`; also the device-flow client behind
-  `agtk usage login`, whose token reaches `usagetoken`'s file and never stderr or a report), `collector` (the Collector's loopback receiver on `usage.collector_port`: OTLP logs, session registration, prompt reports and identity; tracks each session's prompts and skills in memory, so a row leaves under the prompt and skill its work belongs to and a child session's rows carry its parent's (ADR 0070); never reads the ingest token or imports `githubapp`), `sessioninit` (`agtk session init`: the id, environment and parent of a session, from `CLAUDE`, `GHA` or `SHELL`, and the `AGTK_SESSION_ID` line it writes; `cli` registers the session through `sessionreg`), `sessionreg` (the one client of the Collector's loopback port: probe, registration and prompt report, and the wire bodies both ends name; imports none of `githubapp`, `monitor` or `collector`), `monitor` (`agtk monitor start|stop` and the hidden `run`: starts the Collector detached, stops it and serves it in the foreground, under a lock and a pid file in the usage state directory; resolves the ingest token through `usagetoken` only and never prints it), `gitremote`
+  `agtk usage login`, whose token reaches `usagetoken`'s file and never stderr or a report), `collector` (the Collector's loopback receiver on `usage.collector_port`: OTLP logs, session registration, prompt reports and identity; tracks each session's prompts and skills in memory, so a row leaves under the prompt and skill its work belongs to and a child session's rows carry its parent's (ADR 0070); never reads the ingest token or imports `githubapp`), `sessioninit` (`agtk session init`: the id, environment and parent of a session, from `CLAUDE`, `GHA` or `SHELL`, and the `AGTK_SESSION_ID` line it writes; `cli` registers the session through `sessionreg`), `sessionreg` (the one client of the Collector's loopback port: probe, registration and prompt report, and the wire bodies both ends name; imports none of `githubapp`, `monitor` or `collector`), `monitor` (`agtk monitor init|start|stop|status` and the hidden `run`: `init` sets the telemetry variables in Claude Code's user settings file and refuses when it would redirect the person's own logs, send their OTLP headers to the Collector's port or add tool details to an export without their opt-in, and when `claude --version` is older than the minimum it shares with `provider` (`docs/CONSUMER-GUIDE.md`); `status` reads the state, asks the port and the ingest service and judges what it finds without writing anything; the rest starts the Collector detached, stops it and serves it in the foreground, under a lock and a pid file in the usage state directory; resolves the ingest token through `usagetoken` only and never prints it), `gitremote`
   (stdlib-only strict `owner/repo` parser for a checkout's remote URL, shared by `review` and
   `cli`), `config` (the user's `config.yaml`: `auto_update.*` and `usage.*`, among them `usage.outbox_max_bytes` and `usage.collector_port`), `selfupdate` (`agtk update`, with the embedded minisign key), `bump` (`agtk bump check`: read-only; resolves each locked remote Pin live, compares
   referenced content at the candidate version, applies semver/branch/prefix/cooldown policy, and
@@ -102,13 +111,15 @@ Requires Go 1.26+. The module lives at `source/toolkit/go.mod`, not the repo roo
   write-less-code and proportionate-defenses instructions, the proportionate-defenses review note and Claude Code's Concise output style, adoptable on its own), `maintenance.yaml`
   (`merge-dependabot` and the upstream `skill-creator`, for repos that want them), `repo-review.yaml`
   (the `repo-code-review` skill: a whole-repository review whose state lives on a git branch, written by
-  its `scripts/review.py`), plus one stack
+  its `scripts/review.py`), `usage.yaml` (a Claude `SessionStart` and a `UserPromptSubmit` hook that start the
+  Collector, register the session and report prompts; opt-in, extended by no other stack), plus one stack
   per integration (`context7.yaml`, `serena.yaml`, `rtk.yaml`,
   `penpot.yaml`, `playwright.yaml`, `chrome-devtools.yaml`), and `web-development.yaml`, which extends the Penpot, Playwright and Chrome DevTools stacks and adds the hallmark and impeccable design skills
 - `docs/THREAT_MODEL.md` and `docs/ARCHITECTURE.md` — this repo's own trust rules and module
   invariants; there is no `DESIGN.md`, since nothing here has a user interface
 - `docs/adr/` — architecture decision records; consult before changing something an ADR already
   settled
+- `docs/USAGE-MONITORING.md` — adopting the `usage` stack and what leaves the machine
 - `docs/FEATURE-FLOW.md` — the feature flow (`/plan-initiative` puts an approved plan on the
   GitHub-issue backlog as an Initiative, its Features written in full and their items as stubs;
   `/detail-feature` details a Feature's items; `implement-backlog-item` implements an item
@@ -127,6 +138,9 @@ Requires Go 1.26+. The module lives at `source/toolkit/go.mod`, not the repo roo
   until the user deletes it
 - `source/toolkit/internal/cli/tests/` — stack-render tests (e.g. `default_stack_render_test.go`,
   `feature_flow_stack_render_test.go`) that assert what `agtk render` writes for a given stack
+- `source/worker/` — the usage ingest server, a Cloudflare Worker over a D1 database, outside the
+  Go module: `src/` (the router and its routes), `test/` (Vitest, run inside the Workers runtime),
+  `migrations/` (the D1 schema) and `wrangler.jsonc`
 
 ## Definitions catalog
 
@@ -140,6 +154,7 @@ stack lists is never opened and never reported: adding the file is not adding th
 
 ### Always do
 - Run `make check` before considering a change to Go code done
+- Run `npm --prefix source/worker run check` before considering a change to the Worker done
 - Look up unfamiliar domain terms in [CONTEXT.md](CONTEXT.md) rather than guessing a synonym
 - Check `docs/adr/` before revisiting a decision that already has one
 - Keep a skill's `SKILL.md` under the size budget in `source/toolkit/internal/cli/tests/skill_size_budget_test.go`;

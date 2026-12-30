@@ -117,6 +117,74 @@ func TestRecordFlushIfDrainedStampsNothingWhileABatchIsPending(t *testing.T) {
 	}
 }
 
+func TestRecordFlushIfDrainedCountsOnlyTheStoresDestination(t *testing.T) {
+	s, _ := newStore(t)
+	mine := s.WithDestination("sha256:aa")
+	at := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	mustStage(t, s.WithDestination("sha256:bb"), rows("req_1"))
+
+	if drained, err := mine.RecordFlushIfDrained(at); err != nil || !drained {
+		t.Fatalf("RecordFlushIfDrained with only another destination's batch = %v, %v; want true", drained, err)
+	}
+	mustStage(t, mine, rows("req_2"))
+	if drained, err := mine.RecordFlushIfDrained(at.Add(time.Hour)); err != nil || drained {
+		t.Fatalf("RecordFlushIfDrained with its own batch pending = %v, %v; want false", drained, err)
+	}
+	if st := mustFlushState(t, s); !st.LastFlush.Equal(at) {
+		t.Errorf("LastFlush = %v, want %v", st.LastFlush, at)
+	}
+}
+
+func TestAStampOfAnotherDestinationIsResetOnWrite(t *testing.T) {
+	at := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	s, _ := newStore(t)
+	a, b := s.WithDestination("sha256:aa"), s.WithDestination("sha256:bb")
+	want := func(want usagestate.FlushState) {
+		t.Helper()
+		if st := mustFlushState(t, s); st != want {
+			t.Errorf("FlushState = %+v, want %+v", st, want)
+		}
+	}
+
+	if err := a.RecordFailure(at, "HTTP 401"); err != nil {
+		t.Fatal(err)
+	}
+	want(usagestate.FlushState{Destination: "sha256:aa", LastFailure: at, FailureReason: "HTTP 401"})
+
+	mustStage(t, b, rows("req_1"))
+	if drained, err := b.RecordFlushIfDrained(at); err != nil || drained {
+		t.Fatalf("RecordFlushIfDrained with a batch pending = %v, %v; want false", drained, err)
+	}
+	want(usagestate.FlushState{Destination: "sha256:aa", LastFailure: at, FailureReason: "HTTP 401"})
+
+	if err := b.RecordFlush(at); err != nil {
+		t.Fatal(err)
+	}
+	want(usagestate.FlushState{Destination: "sha256:bb", LastFlush: at})
+
+	if err := a.RecordFailure(at, "HTTP 503"); err != nil {
+		t.Fatal(err)
+	}
+	want(usagestate.FlushState{Destination: "sha256:aa", LastFailure: at, FailureReason: "HTTP 503"})
+}
+
+func TestStampsWithoutADestinationAreResetByABoundStore(t *testing.T) {
+	at := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	s, stateDir := newStore(t)
+	writeFile(t, filepath.Join(stateDir, "flush.json"),
+		`{"version": 1, "last_failure": "2026-12-06T09:00:00Z", "failure_reason": "HTTP 401"}`)
+	if st := mustFlushState(t, s); st.Destination != "" || st.FailureReason != "HTTP 401" {
+		t.Fatalf("FlushState = %+v, want the failure with no destination", st)
+	}
+	if err := s.WithDestination("sha256:aa").RecordFlush(at); err != nil {
+		t.Fatal(err)
+	}
+	if st, want := mustFlushState(t, s), (usagestate.FlushState{Destination: "sha256:aa", LastFlush: at}); st != want {
+		t.Errorf("FlushState = %+v, want %+v", st, want)
+	}
+	assertNoLeftovers(t, stateDir)
+}
+
 func TestRecordFlushIfDrainedReturnsErrBusyWhileAnotherHolderKeepsTheLock(t *testing.T) {
 	s, stateDir := newStore(t)
 	holdLock(t, filepath.Join(stateDir, "usage.lock"))

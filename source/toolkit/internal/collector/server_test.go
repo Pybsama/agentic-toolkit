@@ -77,6 +77,19 @@ func gz(t *testing.T, b []byte) []byte {
 	return buf.Bytes()
 }
 
+func TestIdentityAnswersABoundOfZero(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	resp, err := http.Get(r.base + "/v1/identity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(got), `"outbox_max_bytes":0`) {
+		t.Errorf("identity body %q, want a bound of 0", got)
+	}
+}
+
 func TestRoutesAndStatuses(t *testing.T) {
 	_, base := start(t, t.TempDir(), nil)
 
@@ -91,7 +104,7 @@ func TestRoutesAndStatuses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantBody := fmt.Sprintf(`{"daemon":"agtk-collector","agtk_version":"9.9.9","pid":%d,"key_id":%q,"destination":%q}`+"\n", os.Getpid(), tok.KeyID(), tok.Destination())
+	wantBody := fmt.Sprintf(`{"daemon":"agtk-collector","agtk_version":"9.9.9","pid":%d,"key_id":%q,"destination":%q,"outbox_max_bytes":%d}`+"\n", os.Getpid(), tok.KeyID(), tok.Destination(), 1<<20)
 	if string(got) != wantBody {
 		t.Errorf("identity body %q, want %q", got, wantBody)
 	}
@@ -498,8 +511,8 @@ func TestShutdownWaitsForARequestInFlight(t *testing.T) {
 	shut := make(chan error, 1)
 	go func() { shut <- r.s.Shutdown(context.Background()) }()
 	select {
-	case <-shut:
-		t.Fatal("Shutdown returned with a request in flight")
+	case err := <-shut:
+		t.Fatalf("Shutdown returned with a request in flight: %v", err)
 	case <-time.After(150 * time.Millisecond):
 	}
 	close(release)
@@ -937,5 +950,54 @@ func TestIdleLabelsAreSwept(t *testing.T) {
 			tc.trigger(t, r)
 			eventually(t, "the idle labels to be dropped", func() bool { return remembered(r.s) == 0 })
 		})
+	}
+}
+
+func TestAnExportSetsLastEventAndAPromptReportDoesNot(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	r.register(t, "s")
+	lastEvent := func() time.Time {
+		t.Helper()
+		sess, ok, err := r.s.store.GetSession("s")
+		if err != nil || !ok {
+			t.Fatalf("GetSession = %v, %v", ok, err)
+		}
+		return sess.LastEvent
+	}
+	want(t, reportTyped(t, r.base, "s", "p"), 204)
+	if got := lastEvent(); !got.IsZero() {
+		t.Errorf("LastEvent after a prompt report = %v, want zero", got)
+	}
+	want(t, postLogs(t, r.base, api("r1", "s")), 200)
+	if got := lastEvent(); !got.Equal(fixedNow) {
+		t.Errorf("LastEvent after an export = %v, want %v", got, fixedNow)
+	}
+}
+
+func TestARegistrationStoresItsSource(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	stored := func() string {
+		t.Helper()
+		sess, _, err := r.s.store.GetSession("s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sess.Source
+	}
+	body := func(source string) string {
+		return `{"session_id":"s","monitoring_environment":"LOCAL","source":"` + source + `"}`
+	}
+	for _, source := range []string{"CLAUDE", "GHA", "SHELL"} {
+		want(t, register(t, r.base, body(source)), 204)
+		if got := stored(); got != source {
+			t.Errorf("source = %q, want %q", got, source)
+		}
+	}
+	want(t, register(t, r.base, `{"session_id":"s","monitoring_environment":"LOCAL"}`), 204)
+	for _, source := range []string{"claude", "OTHER", " "} {
+		want(t, register(t, r.base, body(source)), 400)
+	}
+	if got := stored(); got != "SHELL" {
+		t.Errorf("source = %q, want SHELL kept", got)
 	}
 }

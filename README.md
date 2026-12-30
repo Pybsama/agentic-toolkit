@@ -40,7 +40,7 @@ release tags stay plain semver instead of needing a `source/toolkit/` prefix.
 ## What you get
 
 - **Definition catalog** under `.agentic-toolkit/catalog/` covering nine typed categories: `skill`, `agent`, `command`, `rule`, `instruction`, `hook`, `mcp`, `setting`, `workflow`. See [`docs/SCHEMA.md`](docs/SCHEMA.md) for shapes.
-- **Shareable stacks** under `.agentic-toolkit/catalog/stacks/` that bundle catalog definitions for consumers to extend: `default.yaml` (the feature flow, the workflow-agnostic skills, the plan-approval instruction, the `caller-named-tools` instruction, which sends questions, plans and the final report through the tools `AGTK_ASK_TOOL` and `AGTK_FINISH_TOOL` name, the skills that write a repo's `docs/THREAT_MODEL.md`, `docs/ARCHITECTURE.md` and `DESIGN.md` with the instruction and review notes that read them, and a Claude `SessionStart` hook that runs `agtk cloud init`; the hook prints one line and does nothing unless one of `AGTK_GH_USER`, `AGTK_GH_EMAIL` or `AGTK_SIGNING_KEY_B64` is set), `memory.yaml` (the memory store, its commands and the memory-first instruction — extended by `default.yaml`, and adoptable on its own), `no-attribution.yaml` (switches off the commit trailer, PR line and session link Claude Code adds to published text; Claude-only, and extended by `default.yaml`), `lean.yaml` (an instruction to write the least code that fully solves the task, one to keep defensive code proportionate to what an attacker could gain, and Claude Code's Concise output style; the style is Claude-only, and the stack is extended by `default.yaml`), `maintenance.yaml` (skills only some repositories want: `merge-dependabot` and the upstream `skill-creator`; not extended by `default.yaml`, adopt it alongside), `repo-review.yaml` (the `repo-code-review` skill, which reviews a whole repository in a resumable Claude Code Workflow and files what it confirms as issues; Claude Code only, not extended by `default.yaml`), and one stack per integration — `context7.yaml`, `serena.yaml`, `rtk.yaml`, `penpot.yaml`, `playwright.yaml`, `chrome-devtools.yaml` — and `web-development.yaml`, which extends the Penpot, Playwright and Chrome DevTools stacks and adds the hallmark and impeccable design skills.
+- **Shareable stacks** under `.agentic-toolkit/catalog/stacks/` that bundle catalog definitions for consumers to extend: `default.yaml` (the feature flow, the workflow-agnostic skills, the plan-approval instruction, the `caller-named-tools` instruction, which sends questions, plans and the final report through the tools `AGTK_ASK_TOOL` and `AGTK_FINISH_TOOL` name, the skills that write a repo's `docs/THREAT_MODEL.md`, `docs/ARCHITECTURE.md` and `DESIGN.md` with the instruction and review notes that read them, and a Claude `SessionStart` hook that runs `agtk cloud init`; the hook prints one line and does nothing unless one of `AGTK_GH_USER`, `AGTK_GH_EMAIL` or `AGTK_SIGNING_KEY_B64` is set), `memory.yaml` (the memory store, its commands and the memory-first instruction — extended by `default.yaml`, and adoptable on its own), `no-attribution.yaml` (switches off the commit trailer, PR line and session link Claude Code adds to published text; Claude-only, and extended by `default.yaml`), `lean.yaml` (an instruction to write the least code that fully solves the task, one to keep defensive code proportionate to what an attacker could gain, and Claude Code's Concise output style; the style is Claude-only, and the stack is extended by `default.yaml`), `maintenance.yaml` (skills only some repositories want: `merge-dependabot` and the upstream `skill-creator`; not extended by `default.yaml`, adopt it alongside), `repo-review.yaml` (the `repo-code-review` skill, which reviews a whole repository in a resumable Claude Code Workflow and files what it confirms as issues; Claude Code only, not extended by `default.yaml`), `usage.yaml` (two Claude Code hooks that measure a repo's sessions' token use, see [docs/USAGE-MONITORING.md](docs/USAGE-MONITORING.md); Claude-only, opt-in, extended by no other stack), and one stack per integration — `context7.yaml`, `serena.yaml`, `rtk.yaml`, `penpot.yaml`, `playwright.yaml`, `chrome-devtools.yaml` — and `web-development.yaml`, which extends the Penpot, Playwright and Chrome DevTools stacks and adds the hallmark and impeccable design skills.
 - **`agtk` CLI** with `init`, `lock`, `fetch`, `plan`, `render`, `sync`, `status`, `memory`, `config`, `update`, `version`. Run any subcommand with `--help` for flags; `--config`, `--source` and `--stack` go after the subcommand.
 - **Lockfile-driven workflow.** `agtk lock` resolves the entry-point stack's `extends:` graph to commit SHAs; `agtk fetch` hydrates the cache deterministically; `agtk render` writes Claude Code's expected layout under `.claude/`. `agtk sync` collapses all three into one command for the common case.
 - **Feature flow.** `/plan-initiative` plans a request on opus without reading the codebase, has its draft reviewed by a second model, and puts the approved plan on the backlog as an Initiative whose Features are written in full, with a mockup of every screen, and whose items are stubs. `/detail-feature owner/repo#N` details every item of a Feature on opus; `detail-backlog-item` details one item, or saves mid-work progress as an issue. `/implement-backlog-item owner/repo#N` — or the Factory, on an item it or a person queued — verifies the item with `agtk backlog verify`, marks it `agtk:in-progress`, lands one task per subagent on sonnet, reviews in a capped loop, opens the PR with its `Closes` lines and flags the later items its work made stale. The flow ships in the `default.yaml` stack, which also sets the session's default model to sonnet. See [docs/FEATURE-FLOW.md](docs/FEATURE-FLOW.md).
@@ -58,6 +58,10 @@ agentic-toolkit/
     cmd/agtk/           # CLI entrypoint
     internal/           # CLI implementation (private packages)
     tools/              # code generators run via `go generate`
+  source/worker/        # the usage ingest server, a TypeScript Cloudflare Worker
+    src/                # the router and its routes
+    test/               # tests, run inside the Workers runtime
+    migrations/         # D1 database migrations
   docs/                 # guides, ADRs, release notes, SCHEMA.md and CONFIG-SCHEMA.md
   .agentic-toolkit/     # the Toolkit namespace
     manifest.yaml       # this repo's entry manifest, and lock.yaml beside it
@@ -85,6 +89,19 @@ Requires Go 1.26+. Use the Makefile so the binary is stamped with `git describe`
 make build      # writes ./bin/agtk
 make install    # go install with the same ldflags
 ```
+
+The Worker in `source/worker` is a separate npm project that the Makefile does not cover. It needs
+Node 26 or later (`.node-version` pins one), and `npm ci` fails on an older Node. From
+`source/worker`:
+
+```bash
+npm ci              # install the locked dependencies
+npm test            # run the tests in a local Workers runtime
+npm run check       # lint, typecheck, test and build
+npx wrangler dev    # serve it locally, with GET /health reporting on its database
+```
+
+None of these needs a Cloudflare account.
 
 ## Releases
 

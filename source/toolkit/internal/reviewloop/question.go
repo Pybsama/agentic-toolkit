@@ -2,6 +2,7 @@ package reviewloop
 
 import (
 	"crypto/rand"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,7 +20,7 @@ type Question struct {
 	// opens with it, so a thread that carries it was written after that.
 	ID string
 	// Finding is the fingerprint asked about, and Step the rejected step with its
-	// Pass, or StepCap; one of them is empty.
+	// Pass; one of them is empty.
 	Finding, Step string
 	Pass          int64
 	Options       []string
@@ -41,10 +42,6 @@ func (q Question) Subject() string {
 	}
 	return q.Step + strconv.FormatInt(q.Pass, 10)
 }
-
-// Waits reports whether the loop waits for the owner's answer. The question about
-// the cap only offers more passes: a capped phase is finished without them.
-func (q Question) Waits() bool { return !q.Closed && q.Step != StepCap }
 
 func (q Question) doc() obj {
 	out := obj{"id": q.ID, "pass": q.Pass, "options": ledgerdoc.StrsToAny(q.Options), "closed": q.Closed}
@@ -134,5 +131,10 @@ func ParseQuestions(data []byte, branch string) ([]Question, error) {
 	if err != nil {
 		return nil, ledgerdoc.Refuse("the review loop's state of %s is unreadable: %v", branch, err)
 	}
-	return questionsOf(doc.(obj)), nil
+	asked := questionsOf(doc.(obj))
+	for i, q := range asked {
+		// The loop waits for no answer about a step that is not one of Steps.
+		asked[i].Closed = q.Closed || q.Step != "" && !slices.Contains(Steps, q.Step)
+	}
+	return asked, nil
 }

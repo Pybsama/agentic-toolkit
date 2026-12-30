@@ -14,6 +14,16 @@ repository also publishes the definitions other repositories render, so what mer
 
 One command listens on a network, and only on loopback: the usage collector (`internal/collector`).
 
+`agtk monitor init` edits Claude Code's user settings file, on request only
+(`internal/monitor/telemetry.go`). It turns on the telemetry by which every session of the machine
+sends its events to the collector's loopback port. They carry the account's email and tool inputs, the
+full text of commands and any token written inline included.
+
+The opt-in `usage` stack renders two Claude Code hooks, which run on every session of a repository
+that adopts it, whoever starts the session (`.agentic-toolkit/catalog/hooks/usage-claude-*.yaml`).
+On a machine with `agtk`, the session-start hook starts the collector and registers the session, and
+the prompt hook reports the prompt's ids.
+
 ## What we protect
 
 1. The review App's private key, and the installation tokens it mints: they can write to every
@@ -62,7 +72,8 @@ reads ids, times and skill names only (`internal/collector/otlp.go`), and keeps 
 
 `agtk session init`, for its own session, and `agtk code-review` and `agtk memory curate`, for each
 Claude session they start, send the session's id, parent, Project, monitoring environment and working
-directory to `POST /v1/sessions` over loopback. The last two also send the time the command started.
+directory to `POST /v1/sessions` over loopback. `agtk session init` also sends its source (`CLAUDE`,
+`GHA` or `SHELL`), and the last two the time the command started.
 
 `agtk session prompt` reads a prompt-submit hook's JSON, which holds the whole prompt, and for every
 prompt sends the session id and prompt id, with the tool use id for a wake-up, to `POST /v1/prompts`. The
@@ -73,6 +84,15 @@ redirect and posts only after the listener on the port identified itself as the 
 
 No OpenTelemetry header the user exports reaches the collector's port from a run `agtk` starts. A
 registered run is given none, and a run whose shell needs them for exporters of its own is not registered.
+
+`agtk monitor status` reads the usage state directory without writing to it and asks the port who
+listens, sending no credential. When it resolves an ingest token, it sends it only to the endpoint the
+token names, with an empty batch that stores nothing (`internal/monitor/status.go`). It prints the
+token's key id, state and expiry, the Collector's version and bound, counts, the ids and Project names
+of sessions it warns about, the paths of unreadable state files and the reason of a failed request,
+which can include the ingest endpoint's URL. It prints no token secret, email address, account id or
+working directory, and text from a file, the daemon or the service is made safe for a terminal
+(`internal/termsafe`).
 
 ## Logs, output and usage rows
 
@@ -93,9 +113,10 @@ address, a name or another contact detail as an ID is the caller's error.
 - **Credentials** each have one package that reads them: `internal/githubapp` for the App,
   `internal/usagetoken` for the ingest token. `credential_surface_test.go` in `internal/cli/tests` keeps
   other packages from reaching them; add a new package to its lists.
-- **A model run** gets no credential it does not need: `usagetoken.Withhold` and
-  `provider.WithholdCredentials` unset them, and `usagetoken.DenyTools` closes the token file. Its read
-  tools are granted for one directory, never for every file.
+- **A model run** gets no credential it does not need; the exceptions are under "Accepted risks". For a
+  run `agtk` starts, `usagetoken.Withhold` and `provider.WithholdCredentials` unset them, and
+  `usagetoken.DenyTools` closes the token file. Its read tools are granted for one directory, never for
+  every file.
 - **A command that takes outside text** gets it in an argument list or on stdin, never in a shell string.
 - **A GitHub client holding the user's token** has no method that posts (ADR 0019).
 - **A stored secret in CI** is used only through a GitHub environment, and only one protected to the
@@ -113,10 +134,12 @@ address, a name or another contact detail as an ID is the caller's error.
 | Once added, a dependency is trusted in every job, its install scripts included, even where a job publishes or signs | adding a dependency means vetting it | it was vetted when it was added |
 | Whoever can dispatch the relay can post any review as the App | they could already merge the change (ADR 0020) | the relay's collaborators are exactly the trusted reviewers |
 | The collector does not authenticate its callers, so any of them can relabel a session's rows with another prompt or skill | the machine has one user (ADR 0058) | it listens on loopback only |
+| With telemetry on, a program that holds the collector's port in its place receives every session's events: the account's email and tool inputs, the full text of commands and any token written inline included | the machine has one user; a foreign listener is reported only when `agtk monitor start`, `stop` or `status` is run, since `agtk monitor init` does not check the port, and the `usage` stack's session-start hook runs `start` and discards its report | the endpoint `agtk monitor init` writes is on loopback, and Claude Code is 2.1.217 or newer: an older one can send the events through a configured HTTP proxy |
 | A Codex run can read the ingest token file, because Codex has no per-tool deny list | the token only writes usage rows and can be revoked | the token gains no other power |
-| Hostile project settings can send usage rows to another host | whoever sets the environment can already replace `PATH` (ADR 0042) | no token of the user's goes with them |
+| A model running in a CI job or a cloud container can read the ingest token that collects its usage, from the environment or from the collector's process, which runs as the same user | The collector needs the token there, and the token only writes usage rows and can be revoked | The token gains no other power |
+| A repository's project settings can send usage rows to another host, and through `HTTPS_PROXY` and `SSL_CERT_FILE` can also read the user's ingest token. One collector serves the machine, so a proxy it started with also carries other repositories' rows until it is stopped | whoever writes those settings can already run commands as the user, which includes reading the token file (ADR 0042) | the user opened and trusted the repository |
 | A cloud session can read the commit-signing key it was given | signing needs it there (ADR 0027) | the key only signs, and authenticates nowhere |
-| The session that fixes findings can edit the review ledger, its acceptances and its pass cap | the ledger is a record, not a control (ADRs 0051 and 0052) | nothing treats the ledger as proof to a third party |
+| The session that fixes findings can edit the review ledger, its acceptances and its pass cap | the ledger is a record, not a control (ADRs 0051, 0052 and 0076) | nothing treats the ledger as proof to a third party |
 | A session started with `--stack-on` runs a pull request's unmerged work with its own credentials, whether or not a review has read it or flagged it | whoever starts the session names the pull request, so running its work, flagged or steered by injected text included, is their decision (ADR 0069) | `agtk backlog stack` refuses a fork's branch, and a flagged pull request stays unmerged with its finding open |
 | A branch can have the uncommitted edits of a tracked file rendered, by naming the file or linking to it | refusing them would mean staging every edit to a definition before rendering it (ADR 0073) | an untracked file, and one marked `skip-worktree` or `assume-unchanged`, stays refused |
 | `AGTK_ALLOW_UNSIGNED=1` installs on the checksum alone | the person installing chose it | it stays off by default |

@@ -52,6 +52,17 @@ func TestProbeLeavesTheTokenIdentifiersEmptyWhenTheDaemonDoesNotReportThem(t *te
 	}
 }
 
+func TestProbeTellsABoundOfZeroFromNoBound(t *testing.T) {
+	daemon := `{"daemon":"` + IdentityName + `"`
+	got := ProbeAt(context.Background(), stub(t, 200, daemon+`,"outbox_max_bytes":0}`))
+	if got.OutboxMaxBytes == nil || *got.OutboxMaxBytes != 0 {
+		t.Errorf("bound %v, want 0", got.OutboxMaxBytes)
+	}
+	if got := ProbeAt(context.Background(), stub(t, 200, daemon+`}`)); got.OutboxMaxBytes != nil {
+		t.Errorf("bound %d, want none", *got.OutboxMaxBytes)
+	}
+}
+
 func TestProbeReportsForeignForAnythingElse(t *testing.T) {
 	for name, tc := range map[string]struct {
 		status int
@@ -103,6 +114,78 @@ func TestProbeReportsForeignForAListenerThatNeverAnswers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if got := ProbeAt(ctx, "http://"+l.Addr().String()); got.Kind != Foreign {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// rawListener hands serve a loopback listener and returns its URL.
+func rawListener(t *testing.T, serve func(net.Listener)) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serve(l)
+	}()
+	t.Cleanup(func() {
+		_ = l.Close()
+		<-done
+	})
+	return "http://" + l.Addr().String()
+}
+
+func TestProbeReportsForeignForAListenerThatDoesNotSpeakHTTP(t *testing.T) {
+	for name, banner := range map[string]string{
+		"banner":           "SSH-2.0-OpenSSH_9.6\r\n",
+		"accept and close": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			url := rawListener(t, func(l net.Listener) {
+				for {
+					conn, err := l.Accept()
+					if err != nil {
+						return
+					}
+					_, _ = conn.Write([]byte(banner))
+					_ = conn.Close()
+				}
+			})
+			if got := ProbeAt(context.Background(), url); got.Kind != Foreign || got.TimedOut {
+				t.Errorf("got %+v", got)
+			}
+		})
+	}
+}
+
+func TestProbeReportsNoneForAListenerThatClosesDuringTheProbe(t *testing.T) {
+	url := rawListener(t, func(l net.Listener) {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_ = l.Close()
+		_ = conn.Close()
+	})
+	if got := ProbeAt(context.Background(), url); got.Kind != None {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestProbeReportsTheDaemonThatAnswersOnlyTheSecondConnection(t *testing.T) {
+	url := rawListener(t, func(l net.Listener) {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_ = conn.Close()
+		_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"daemon":"` + IdentityName + `","agtk_version":"v1.2.3","pid":99}`))
+		}))
+	})
+	if got := ProbeAt(context.Background(), url); got.Kind != Daemon || got.PID != 99 {
 		t.Errorf("got %+v", got)
 	}
 }

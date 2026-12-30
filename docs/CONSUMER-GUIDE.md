@@ -816,10 +816,7 @@ owner there: an **Owner question** in [CONTEXT.md](../CONTEXT.md).
   `agtk backlog labels sync --repo owner/repo`.
 - Reply on the thread, from an account that can push, with a line the question
   offers: `agtk: defer`, `agtk: direct <how>`, `agtk: more`, `agtk: cleared` or
-  `agtk: stop`. When the loop has used all its passes, `agtk: more` gives it two
-  more, so nobody needs a checkout to raise the cap. That question is an offer:
-  nothing waits for it and it adds no label. To leave the change as it stands,
-  resolve its thread.
+  `agtk: stop`.
 - `agtk code-review answers --pr N --apply`, run from a checkout of the pull
   request's head branch, applies the answers to the loop's ledger and removes the
   label once no question waits. Without `--apply` it only reports. When the loop
@@ -828,6 +825,10 @@ owner there: an **Owner question** in [CONTEXT.md](../CONTEXT.md).
   question waits until its answer is applied, whatever was replied. It reads the
   questions through GitHub's API, so it needs no checkout of the repository.
 - The label is only a signal. Taking it off by hand changes nothing.
+
+A loop that used all its passes asks nothing there. Ask the agent to raise the
+cap, or run `agtk code-review loop raise --phase <local|pr> --max <n>` yourself;
+ten passes are the most a phase takes (ADR 0076).
 
 The loop keeps its ledger on the branch `agtk-state` of `origin`, one file per
 pull request branch, so any clone can go on with it (ADR 0067). agtk creates that
@@ -1312,6 +1313,14 @@ to the ingest endpoint of the stored ingest token (`agtk usage login` stores it)
 loopback port `usage.collector_port` (default `43180`) and does not authenticate its callers: anyone
 on the machine can post to it.
 
+**The `usage` stack** (`.agentic-toolkit/catalog/stacks/usage.yaml`) is how a repository adopts
+collection. It renders two Claude Code hooks: at `SessionStart`, `agtk monitor start` and then
+`agtk session init CLAUDE`; at `UserPromptSubmit`, `agtk session prompt`. Both are silent and never
+fail a session, and the stack sets no environment variable. The session-start hook can hold a
+session's start for up to 30 seconds while the Collector starts or is replaced. It is opt-in and no other stack
+extends it. [Usage monitoring](USAGE-MONITORING.md) is the guide to adopting it on a developer
+machine, in GitHub Actions and in a cloud container, and to what leaves the machine.
+
 - **Fields kept.** Of each `api_request` event the Collector keeps `request_id`, `session.id`,
   `prompt.id`, `model`, the input, output, cache-read and cache-creation token counts, the event
   timestamp, `user.account_uuid`, `user.email`, `organization.id`, `agent.name`, `agent_id`,
@@ -1334,6 +1343,106 @@ on the machine can post to it.
   the background. A full Outbox drops its oldest rows and counts them. With `0` the Outbox holds
   nothing, and each export is forwarded before the Collector replies, except the held rows of a
   session waiting for its parent.
+
+#### Turning telemetry on
+
+`agtk monitor init` makes every Claude Code session started afterwards on the machine or container
+send its log events to the Collector. Run it after `agtk sync` and before Claude starts, as
+`agtk sync && agtk monitor init` in a shell, a cloud setup script or a CI job. A session already
+running keeps its old settings. The command needs no ingest token and no Collector, and starts
+neither.
+
+It needs **Claude Code 2.1.217 or newer**. With an older version, the logs, the full text of commands
+and any token written inline included, can go through a configured proxy, and OTLP headers an
+administrator sets in Claude Code's managed settings can go to the Collector's port with the logs.
+`agtk` sees neither managed settings nor the proxy they set, so every run of the command reads
+`claude --version`, whether or not a proxy is set, and for an older version it writes nothing and
+exits 1. Update Claude Code to proceed.
+
+The version is that of the `claude` on `PATH`. When it cannot be read, as before Claude Code is
+installed, the command sets the variables, exits 0 and says in its output that the version was not
+checked. A different, older version run later is not covered.
+
+It sets six variables under `env` in Claude Code's user settings file, `settings.json` in the
+directory `CLAUDE_CONFIG_DIR` names, else in `~/.claude`:
+
+| Variable | Value |
+|---|---|
+| `CLAUDE_CODE_ENABLE_TELEMETRY` | `1` |
+| `OTEL_LOGS_EXPORTER` | `otlp` |
+| `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` | `http/json` |
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | `http://127.0.0.1:<usage.collector_port>/v1/logs` |
+| `OTEL_LOGS_EXPORT_INTERVAL` | `1000` |
+| `OTEL_LOG_TOOL_DETAILS` | `1` |
+
+The settings are the user's, so telemetry is on for every repository; the Collector still forwards
+only registered sessions. With no Collector listening, sessions work as usual and their events are
+lost.
+
+- **After a port change**, run it again: the endpoint holds the port.
+- **A user-scope render** of a setting with `env` removes these variables until `agtk monitor init`
+  runs again.
+- **To turn telemetry off**, delete the six variables from the file's `env`.
+- **Logs that already go off the machine**, or to any other address than the one below, are left
+  alone. When `OTEL_LOGS_EXPORTER`,
+  `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` is set, in the file's
+  `env` or in the command's environment, and the logs endpoint of that same source is not
+  `http://127.0.0.1:<any port>/v1/logs`, the command writes nothing and exits 1. It names the
+  variable and where it is set, never its value. An empty value counts as unset. Managed settings are
+  not read. They outrank these variables, and a logs destination they set receives the tool details
+  too.
+- **OTLP headers** stop the command. When `OTEL_EXPORTER_OTLP_HEADERS` or
+  `OTEL_EXPORTER_OTLP_LOGS_HEADERS` is set, in the file's `env` or in the command's environment, the
+  headers, which often hold a vendor's key, would be sent to the Collector's port with the logs. The
+  command writes nothing and exits 1, naming the variable and where it is set, never its value. An
+  empty value counts as unset. The same holds for the `otelHeadersHelper` setting, a script whose
+  output Claude Code adds as headers; it is read from the user settings file only, and `null` or
+  `""` counts as unset. If you set OTLP headers for your own export, you cannot use
+  `agtk monitor init` until you remove them.
+- **Tool details switched off** stay off. When `OTEL_LOG_TOOL_DETAILS`, the file's value or else the
+  environment's, is set to something other than `1`, `true`, `yes` or `on` (any case), the command
+  writes nothing and exits 1. It names the variable and where it is set, never its value. An empty
+  value counts as unset. Remove the variable or set it to `1` to proceed.
+- **Traces you already export** stop the command until you opt in. When neither the file's `env` nor
+  the environment sets `OTEL_LOG_TOOL_DETAILS`, and `OTEL_TRACES_EXPORTER`, the file's value or else
+  the environment's, is set to something other than `none` (any case), turning tool details on would
+  add tool inputs, such as command text, to those traces. The command writes nothing and exits 1,
+  naming the variable and where it is set, never its value. An empty value counts as unset. Set
+  `OTEL_LOG_TOOL_DETAILS` to `1` to proceed.
+- **Detailed beta tracing you already have on** stops the command until you opt in. When neither
+  sets `OTEL_LOG_TOOL_DETAILS`, `ENABLE_BETA_TRACING_DETAILED` is `1`, `true`, `yes` or `on` (any
+  case) and `BETA_TRACING_ENDPOINT` is set, each the file's value or else the environment's, turning
+  tool details on would send tool inputs, such as command text, to that endpoint, even with
+  `OTEL_TRACES_EXPORTER=none`. The command writes nothing and exits 1, naming
+  `BETA_TRACING_ENDPOINT` and where it is set, never its value. Set `OTEL_LOG_TOOL_DETAILS` to `1`
+  to proceed.
+- **A loopback endpoint on another port** is not left alone. An
+  `http://127.0.0.1:<any port>/v1/logs` endpoint is replaced, with the exporter and protocol beside
+  it, even when it is an OpenTelemetry collector of your own, which then receives no more logs.
+- **Every replaced value is named.** Another value of any of the six in the file that is not refused
+  is replaced, and the output names the variable with the value it had, so it can be put back. When
+  the file has none and the environment holds another value, the file's overrides it and the output
+  names that too.
+- **Traces and metrics you export yourself** keep their destination, but once the command succeeds
+  telemetry is on for them.
+  `OTEL_LOG_TOOL_DETAILS=1` adds tool inputs to trace spans (the full text of Bash commands, any token
+  written inline included). In metrics it only puts real agent, skill, plugin and MCP names in place
+  of placeholders.
+- **Detailed beta tracing** sends logs to `BETA_TRACING_ENDPOINT` instead, tool inputs included, so
+  the Collector gets none and no usage is collected while it is active. Claude Code activates it when
+  `ENABLE_BETA_TRACING_DETAILED` is on and that endpoint is set.
+
+The output says on every run that telemetry is on for your own traces and metrics, that logs and
+traces carry tool inputs, and that detailed beta tracing moves the logs, which it still does when the
+command succeeds with beta tracing on because you set `OTEL_LOG_TOOL_DETAILS` to `1`. The command
+does not detect metrics exporters, so check those against your own setup.
+
+Every other setting keeps its value, and nothing is written when the six already hold theirs. A write
+sorts the keys and indents the file anew, so the first one can show as a whole-file diff where the
+file is under version control. A symlink stays one and an existing file keeps its mode; a new file is
+`0600`. The command prints one line on stdout and exits 0 when the variables are set, 1 when it
+refuses or fails (a file that is not a JSON object, an `env` that is not one, a symlink that points at
+nothing, a failed write) and 2 on a usage error.
 
 #### How a row gets its skill
 
@@ -1444,8 +1553,8 @@ With no Collector running, or a registration that fails
 or is not done within five seconds, the run goes ahead unregistered and nothing is printed. Codex
 runs are neither registered nor changed.
 
-`agtk session prompt` reports every submitted prompt. To use it, run it as Claude Code's
-`UserPromptSubmit` hook; no stack renders that hook. It reads the hook's JSON on stdin and sends the
+`agtk session prompt` reports every submitted prompt. It is for Claude Code's `UserPromptSubmit`
+hook, which the `usage` stack renders. It reads the hook's JSON on stdin and sends the
 Collector the session id and prompt id, and the tool use id when the prompt is a wake-up: one that starts
 with `<task-notification>` and has a `<tool-use-id>` right after its task id. It waits at most one second. The prompt's text is
 not sent, and input without both ids sends nothing. It works with or without `AGTK_SESSION_ID`, prints
@@ -1472,6 +1581,54 @@ sending with the token it loaded until `agtk monitor stop`. Both keep their file
 the usage state directory, `${XDG_STATE_HOME:-~/.local/state}/agentic-toolkit/usage`:
 `collector.pid`, `collector.log`, `collector.lock`, which the Collector holds while it runs, and
 `monitor.lock`, which keeps concurrent starts and stops from racing.
+
+#### When a session shows no data
+
+Run `agtk monitor status` first. It prints, one fact a line, whether a Collector listens on the port,
+its version and Outbox bound, the ingest token's key id, state and expiry, what the Outbox holds, the
+registered sessions seen in the last 24 hours, the last successful and last failed forward, and the
+rows dropped, lost and rejected by the ingest service and the events dropped and ignored, as totals
+since the usage state directory was created. Ignored events are those the Collector does not read, so
+a large number is normal. The last forwards shown are those of the running Collector's ingest token,
+or of this shell's when no Collector runs; forwards recorded without naming a token, as by an older
+Collector, are shown too. Then come the problems and warnings, each with its next step, and a
+one-line verdict. A **problem** means collection does not work and needs a person; a **warning** does
+not change the exit code.
+
+| Seen | Verdict | Next step |
+|---|---|---|
+| no Collector listens | problem | `agtk monitor start` |
+| another program holds the port | problem | set `usage.collector_port` to another port, then `agtk monitor start` |
+| the listener did not identify itself in time | problem | run it again; if it stays so, change the port |
+| the Collector on the port is not the one this usage state directory records, as when it was started under another `XDG_STATE_HOME` | problem | run it from the shell whose state directory started that Collector, or set `usage.collector_port` to another port, then `agtk monitor start`; until then the sessions, held rows, last forwards and totals here are not judged |
+| no ingest token here and no Collector | problem | `agtk usage login`, then `agtk monitor start` |
+| the token is malformed, or its file is readable by others, is not a regular file or cannot be opened | problem | `agtk usage login` |
+| the ingest service refuses the token, or it is revoked | problem | `agtk usage login`, then `agtk monitor start` |
+| the ingest service cannot be reached, or the endpoint is wrong | problem | what the printed reason says |
+| the Collector sends with another ingest token than this shell's | problem | `agtk monitor start`, run with this token from the shell whose state directory started that Collector when this one does not record it |
+| no token here and the Collector's last forward failed | problem | what the recorded reason says |
+| no token here and the Collector's last forward worked, or none was tried | healthy | none; the output says the token was not checked here |
+| the last forward failed while the service accepts the token | warning | rows held for this token are sent again once a forward succeeds, not those held for another; rows exported at an Outbox bound of 0 are not sent again; if it keeps failing while a Collector runs, `agtk monitor stop`, then `agtk monitor start` from this shell, as the Collector keeps the proxy and CA settings of the shell that started it |
+| rows held for another ingest token than the Collector's, or than this shell's when no Collector runs | warning | only a Collector whose token has the same key id and endpoint sends them; otherwise they stay until the Outbox bound displaces them, or, with a bound of 0, which displaces nothing, until such a Collector runs |
+| a Claude Code session with no telemetry yet | warning | `agtk monitor init`; a session before its first prompt looks the same |
+| a session registered under another ingest token | warning | resume it or run `/clear` |
+| the token is expiring | warning | `agtk usage login`, then `agtk monitor start` |
+| the ingest service rejected rows | warning | they are not sent again; the reasons are in `rejected.log` in the usage state directory |
+| a state file the Collector moved aside (`*.corrupt-<n>`) | warning | rows in a moved Outbox batch are not sent; agtk never deletes the file, so the warning stays until you do |
+| rows dropped or lost, events of unregistered sessions, an unreadable state file, a Collector of another version or Outbox bound | warning | printed with each |
+
+When the token is set in the environment, the advice to log in also says to unset it, since it wins
+over the saved one.
+
+It takes no lock and changes nothing in the usage state directory, which it does not create. With a
+token, it asks the ingest service about it by sending an empty batch, which stores nothing, to the
+endpoint the token names, within `usage.request_timeout`. A shell with no token, as when a CI job
+gives it only to the step that starts the Collector, is judged by the Collector's last forward. It
+prints no token secret, email address, account id or working directory.
+
+It exits 0 when collection works, with or without warnings, 1 when the status could not be worked out
+(a `config.yaml` that does not load names its key), 2 on a usage error and 8 when a problem is listed,
+after the whole report.
 
 `agtk version` prints the version and build information; `agtk --version` is a usage error.
 

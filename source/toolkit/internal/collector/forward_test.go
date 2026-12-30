@@ -401,14 +401,15 @@ func TestUnheldRowsAreAnsweredByIngestBeforeTheReply(t *testing.T) {
 		answer answerFunc
 		code   int
 		want   usagestate.Counters
+		logged string
 	}{
-		{"accepted", acceptAll, 200, usagestate.Counters{}},
-		{"partly rejected", rejecting("r2"), 200, usagestate.Counters{RejectedRows: 1}},
-		{"token refused", status(401), 503, usagestate.Counters{LostRows: 2}},
-		{"token forbidden", status(403), 503, usagestate.Counters{LostRows: 2}},
-		{"endpoint wrong", status(404), 503, usagestate.Counters{LostRows: 2}},
-		{"server failing", status(500), 503, usagestate.Counters{LostRows: 2}},
-		{"invalid answer", func(context.Context, []string) (int, string, error) { return 200, "{}", nil }, 503, usagestate.Counters{LostRows: 2}},
+		{"accepted", acceptAll, 200, usagestate.Counters{}, ""},
+		{"partly rejected", rejecting("r2"), 200, usagestate.Counters{RejectedRows: 1}, "r2"},
+		{"token refused", status(401), 503, usagestate.Counters{LostRows: 2}, ""},
+		{"token forbidden", status(403), 503, usagestate.Counters{LostRows: 2}, ""},
+		{"endpoint wrong", status(404), 503, usagestate.Counters{LostRows: 2}, ""},
+		{"server failing", status(500), 503, usagestate.Counters{LostRows: 2}, ""},
+		{"invalid answer", func(context.Context, []string) (int, string, error) { return 200, "{}", nil }, 503, usagestate.Counters{LostRows: 2}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t, rigOpts{answer: tc.answer})
@@ -420,10 +421,50 @@ func TestUnheldRowsAreAnsweredByIngestBeforeTheReply(t *testing.T) {
 			if got := r.wire.sent(); got["r1"] == 0 || got["r2"] == 0 {
 				t.Errorf("sent %v", got)
 			}
-			if exists(t, filepath.Join(r.dir, "rejected.log")) {
-				t.Error("a rejection of a row sent at once was logged")
+			if tc.logged != "" {
+				wantOneUnbatchedReject(t, r, tc.logged)
+			} else if exists(t, filepath.Join(r.dir, "rejected.log")) {
+				t.Error("rejected.log exists though ingest rejected no row")
+			}
+			st, _ := r.store.FlushState()
+			if delivered := tc.code == 200; st.LastFlush.Equal(fixedNow) != delivered || st.LastFailure.Equal(fixedNow) == delivered || (st.FailureReason == "") != delivered {
+				t.Errorf("flush state %+v, delivered %v", st, delivered)
 			}
 		})
+	}
+}
+
+// wantOneUnbatchedReject checks that r's rejected.log is one line naming id and
+// the reason answerBody gives, under no batch.
+func wantOneUnbatchedReject(t *testing.T, r *rig, id string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(r.dir, "rejected.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line struct {
+		Batch     string `json:"batch"`
+		RequestID string `json:"request_id"`
+		Reason    string `json:"reason"`
+	}
+	// Unmarshal refuses a second line.
+	if err := json.Unmarshal(raw, &line); err != nil {
+		t.Fatalf("rejected.log %q: %v", raw, err)
+	}
+	if line.Batch != "" || line.RequestID != id || line.Reason != "nope" {
+		t.Errorf("rejected.log %q, want %s rejected as nope under no batch", raw, id)
+	}
+}
+
+func TestARejectionThatCannotBeLoggedChangesNeitherTheReplyNorTheCounters(t *testing.T) {
+	r := newRig(t, rigOpts{answer: rejecting("r2")})
+	if err := os.Mkdir(filepath.Join(r.dir, "rejected.log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.register(t, "known")
+	want(t, postLogs(t, r.base, api("r1", "known"), api("r2", "known")), 200)
+	if c := r.counters(t); c != (usagestate.Counters{RejectedRows: 1}) {
+		t.Errorf("counters %+v", c)
 	}
 }
 
@@ -434,6 +475,10 @@ func TestAnUnheldSendPastTheRequestTimeoutIsLost(t *testing.T) {
 	want(t, postLogs(t, r.base, api("r1", "known")), 503)
 	if c := r.counters(t); c != (usagestate.Counters{LostRows: 1}) {
 		t.Errorf("counters %+v", c)
+	}
+	st, _ := r.store.FlushState()
+	if !st.LastFailure.Equal(fixedNow) || !strings.Contains(st.FailureReason, context.DeadlineExceeded.Error()) {
+		t.Errorf("flush state %+v, want the timeout stamped", st)
 	}
 }
 
@@ -634,9 +679,10 @@ func TestAFlushSendsOnlyBatchesBoundToItsDestination(t *testing.T) {
 	}
 	// The server has a batch before the Sender takes it off the Outbox.
 	eventually(t, "only the foreign row to be left pending", func() bool { return r.pending(t) == 1 })
-	if fs, _ := r.store.FlushState(); !fs.LastFlush.IsZero() {
-		t.Error("a flush that left a batch pending was stamped as drained")
-	}
+	eventually(t, "the flush to be stamped while the foreign batch is pending", func() bool {
+		fs, _ := r.store.FlushState()
+		return fs.LastFlush.Equal(fixedNow)
+	})
 }
 
 func TestAServerSendsNothingStagedForAnotherTokensDestination(t *testing.T) {
@@ -882,6 +928,7 @@ func TestAnUnheldSendThatFailsPartwayCountsOnlyTheUnansweredRowsLost(t *testing.
 	if c := r.counters(t); c != (usagestate.Counters{LostRows: 1, RejectedRows: 1}) {
 		t.Errorf("counters %+v", c)
 	}
+	wantOneUnbatchedReject(t, r, "r0")
 }
 
 // testRows returns the rows the receiver makes of an api_request event of the
